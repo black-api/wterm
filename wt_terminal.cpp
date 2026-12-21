@@ -73,6 +73,7 @@ struct Tab {
     std::string color;
     std::string icon = "pwsh.png";
     bool closing = false;
+    bool closePending = false;
     bool zoomed = false;
 };
 
@@ -659,6 +660,31 @@ static void swapFocused(Tab* t, const char* dir) {
 
 static bool g_tabSync = false;
 
+static gboolean closeTabIdle(gpointer data) {
+    Tab* t = (Tab*)data;
+    if (std::find(g.tabs.begin(), g.tabs.end(), t) != g.tabs.end()) closeTab(t);
+    return G_SOURCE_REMOVE;
+}
+
+// True when the button event lands inside widget w. Widgets here share one
+// GdkWindow, so a nested event box or button never receives clicks of its own:
+// the outer tab button receives them and must test the close area itself.
+static bool eventHitsWidget(GtkWidget* w, GdkEventButton* e) {
+    if (!w || !gtk_widget_get_realized(w)) return false;
+    GtkWidget* top = gtk_widget_get_toplevel(w);
+    if (!top || !gtk_widget_get_realized(top)) return false;
+    int cx = 0, cy = 0;
+    if (!gtk_widget_translate_coordinates(w, top, 0, 0, &cx, &cy)) return false;
+    int ox = 0, oy = 0;
+    gdk_window_get_origin(gtk_widget_get_window(top), &ox, &oy);
+    GtkAllocation a;
+    gtk_widget_get_allocation(w, &a);
+    double rx = 0, ry = 0;
+    gdk_event_get_root_coords((GdkEvent*)e, &rx, &ry);
+    return rx >= ox + cx && rx < ox + cx + a.width &&
+           ry >= oy + cy && ry < oy + cy + a.height;
+}
+
 static gboolean grabFocusIdle(gpointer data) {
     GtkWidget* w = GTK_WIDGET(data);
     if (gtk_widget_get_realized(w) && gtk_widget_get_visible(w))
@@ -702,7 +728,6 @@ static void onTabClicked(GtkToggleButton* b, gpointer data) {
     selectTab(t);
 }
 
-static void onTabCloseClicked(GtkButton*, gpointer data) { closeTab((Tab*)data); }
 
 static Tab* createTab(const std::string& cwd, const std::vector<std::string>& cmd, int insertAt = -1,
                       const std::string& iconName = "pwsh.png") {
@@ -802,10 +827,17 @@ static Tab* createTab(const std::string& cwd, const std::vector<std::string>& cm
     GtkWidget* label = gtk_label_new("Terminal");
     gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
     gtk_label_set_max_width_chars(GTK_LABEL(label), 22);
-    GtkWidget* closeBtn = gtk_button_new_from_icon_name("window-close-symbolic", GTK_ICON_SIZE_MENU);
-    gtk_button_set_relief(GTK_BUTTON(closeBtn), GTK_RELIEF_NONE);
-    gtk_widget_set_focus_on_click(closeBtn, FALSE);
+    // Close target: a plain box. Nested buttons and event boxes inside the tab
+    // toggle button never receive clicks here, so the tab button's own
+    // button-press handler checks whether the press is inside this box and
+    // closes the tab instead of toggling it.
+    GtkWidget* closeBtn = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_valign(closeBtn, GTK_ALIGN_CENTER);
     gtk_style_context_add_class(gtk_widget_get_style_context(closeBtn), "wt-tab-close");
+    gtk_widget_set_tooltip_text(closeBtn, "Close tab");
+    GtkWidget* closeGlyph = gtk_image_new_from_icon_name("window-close-symbolic", GTK_ICON_SIZE_MENU);
+    gtk_image_set_pixel_size(GTK_IMAGE(closeGlyph), 12);
+    gtk_box_pack_start(GTK_BOX(closeBtn), closeGlyph, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), icon, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), label, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(box), closeBtn, FALSE, FALSE, 0);
@@ -814,7 +846,17 @@ static Tab* createTab(const std::string& cwd, const std::vector<std::string>& cm
     t->label = label;
     t->closeBtn = closeBtn;
     g_signal_connect(btn, "clicked", G_CALLBACK(onTabClicked), t);
-    g_signal_connect(closeBtn, "clicked", G_CALLBACK(onTabCloseClicked), t);
+    g_signal_connect(btn, "button-press-event", G_CALLBACK(+[](GtkWidget*, GdkEventButton* e, gpointer data) -> gboolean {
+        Tab* tt = (Tab*)data;
+        if (e->button != 1 || !eventHitsWidget(tt->closeBtn, e)) return FALSE;
+        // Close after the event finishes, so the widget is not destroyed
+        // while GTK is still dispatching this press.
+        if (!tt->closePending) {
+            tt->closePending = true;
+            g_idle_add(closeTabIdle, tt);
+        }
+        return TRUE;   // consume the press so the tab never toggles
+    }), t);
 
     if (insertAt >= 0 && insertAt < (int)g.tabs.size()) {
         g.tabs.insert(g.tabs.begin() + insertAt, t);
@@ -863,8 +905,10 @@ static void loadCss() {
         // Window: rounded corners, shadow (Win11 corner radius 8px).
         // Win11-style rounded corners with a soft shadow; extents stay small
         // (~14px) so the WM still places the window fully on-screen.
-        "decoration { border-radius: 8px; margin: 8px; "
-        "  box-shadow: 0 0 0 1px rgba(0,0,0,0.85), 0 6px 20px rgba(0,0,0,0.45); }\n"
+        // Small margin + modest shadow: 8px radius, ~10px extents so the
+        // WM can center the window fully on-screen.
+        "decoration { border-radius: 8px; margin: 4px; "
+        "  box-shadow: 0 0 0 1px rgba(0,0,0,0.85), 0 4px 14px rgba(0,0,0,0.45); }\n"
         "window { background-color: #0C0C0C; }\n"
         "window.wt-main-window { background-color: transparent; }\n"
         // Title bar / tab row: Windows Terminal TabViewBackground (App.xaml, dark) = #2e2e2e.
@@ -895,13 +939,15 @@ static void loadCss() {
         "              inset -1px 0 0 rgba(255,255,255,0.07); }\n"
         "button.wt-tab label { color: rgba(255,255,255,0.77); font-weight: normal; }\n"
         "button.wt-tab:checked label { color: #FFFFFF; font-weight: 600; }\n"
-        "button.wt-tab button.wt-tab-close { background: transparent; background-image: none; "
+        "button.wt-tab .wt-tab-close { background: transparent; background-image: none; "
         "  border: none; box-shadow: none; padding: 0; margin: 0 0 0 4px; min-width: 18px; "
-        "  min-height: 18px; border-radius: 4px; opacity: 0; color: rgba(255,255,255,0.77); }\n"
-        "button.wt-tab:hover button.wt-tab-close, button.wt-tab:checked button.wt-tab-close "
+        "  min-height: 18px; border-radius: 4px; opacity: 0; }\n"
+        "button.wt-tab:hover .wt-tab-close, button.wt-tab:checked .wt-tab-close "
         "  { opacity: 1; }\n"
-        "button.wt-tab button.wt-tab-close:hover { background-color: rgba(255,255,255,0.06); color: #FFFFFF; }\n"
-        "button.wt-tab button.wt-tab-close:active { background-color: rgba(255,255,255,0.04); }\n"
+        "button.wt-tab .wt-tab-close:hover { background-color: rgba(255,255,255,0.06); }\n"
+        "button.wt-tab .wt-tab-close:active { background-color: rgba(255,255,255,0.04); }\n"
+        "button.wt-tab .wt-tab-close image { color: rgba(255,255,255,0.77); }\n"
+        "button.wt-tab .wt-tab-close:hover image { color: #FFFFFF; }\n"
         // New-tab split button (plus + chevron).
         "button.wt-iconbtn { background: transparent; background-image: none; border: none; "
         "  box-shadow: none; min-width: 30px; min-height: 30px; padding: 0; margin: 0 2px 4px 2px; "
@@ -1976,7 +2022,7 @@ static void buildWindow() {
     if (rgba) gtk_widget_set_visual(win, rgba);
     gtk_style_context_add_class(gtk_widget_get_style_context(win), "wt-main-window");
     gtk_window_set_title(GTK_WINDOW(win), "WTerminal");
-    gtk_window_set_default_size(GTK_WINDOW(win), 1120, 600);
+    gtk_window_set_default_size(GTK_WINDOW(win), 1040, 520);
     gtk_window_set_position(GTK_WINDOW(win), GTK_WIN_POS_CENTER);
     std::string icon = assetPath("terminal.png");
     if (fs::exists(icon)) {

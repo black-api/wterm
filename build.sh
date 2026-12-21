@@ -18,7 +18,7 @@ mkdir -p dist
     --name wterminal \
     --binary-name wterminal \
     --version "$VERSION" \
-    --icon assets/wterminal.png \
+    --icon assets/terminal.png \
     --depends "libgtk-3-0 (>= 3.24), libvte-2.91-0 (>= 0.68), libc6 (>= 2.34), libcairo2, libglib2.0-0, fontconfig" \
     --desktop-name WTerminal \
     --comment "WTerminal - a Linux terminal with a Windows 11-inspired interface" \
